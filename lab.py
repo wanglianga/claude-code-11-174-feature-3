@@ -1,26 +1,28 @@
+"""补偿工作台样例环境（仅静态托管，不接真实付款）。
+
+与前版本一样只依赖 Python 标准库：
+- 从 dist/ 托管 index.html、app.js 与数据文件；
+- 按 lab.json 的 delay_ms 对指定路径模拟网络延迟（默认 /attendance.json 185ms、
+  /old.json 120ms），用于复现“到账确认后旧待到账结果随后到达”的时序；
+- 默认 127.0.0.1 + 随机端口；设置 LAB_PORT 时监听 0.0.0.0:该端口（供 Docker 使用）。
+"""
+import argparse
 from contextlib import contextmanager
-from http.cookies import SimpleCookie
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import os
 import json
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from secrets import token_urlsafe
-import sys
-from threading import Event, Lock, Thread
-from time import sleep
-from urllib.parse import urlsplit
+import threading
+import time
 
-
-ROLES = {'alpha': ('R17', True), 'beta': ('R28', True), 'alpha-reader': ('R17', False)}
-FILES = {'/notes.txt': ('R17', 'notes.txt', .46), '/r28.txt': ('R28', 'r28.txt', .08)}
+HERE = Path(__file__).resolve().parent
 
 
 @contextmanager
-def hosting(root, host='127.0.0.1', port=0):
+def hosting(root, host="127.0.0.1", port=0):
     root = Path(root).resolve()
-    payloads = {name: (root / name).read_bytes() for _, name, _ in FILES.values()}
-    sessions = {}
-    withdrawn = set()
-    lock = Lock()
+    manifest = json.loads((root / "lab.json").read_text(encoding="utf-8"))
+    delays = manifest.get("delay_ms", {})
 
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args):
@@ -29,82 +31,42 @@ def hosting(root, host='127.0.0.1', port=0):
         def log_message(self, *args):
             pass
 
-        def reply(self, status, body=b'', mime='application/json', cookie=None, delay=0):
-            self.send_response(status)
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Content-Type', mime)
-            self.send_header('Content-Length', str(len(body)))
-            if cookie:
-                self.send_header('Set-Cookie', cookie)
-            self.end_headers()
-            if delay:
-                self.wfile.flush()
-                sleep(delay)
-            try:
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
-
-        def role(self):
-            cookie = SimpleCookie(self.headers.get('Cookie', '')).get('interview_session')
-            return sessions.get(cookie.value) if cookie else None
-
-        def do_POST(self):
-            path = urlsplit(self.path).path
-            if path == '/sample-session':
-                try:
-                    choice = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))['role']
-                    role = ROLES[choice]
-                except (ValueError, KeyError, TypeError):
-                    self.reply(400)
-                    return
-                with lock:
-                    token = token_urlsafe(24)
-                    sessions[token] = role
-                cookie = f'interview_session={token}; Path=/; HttpOnly; SameSite=Strict'
-                self.reply(200, b'{}', cookie=cookie)
-            elif path == '/withdraw':
-                with lock:
-                    permitted = self.role() == ('R17', True)
-                    if permitted:
-                        withdrawn.add('R17')
-                self.reply(200 if permitted else 403, b'{}')
-            else:
-                self.reply(404)
+        def guess_type(self, path):
+            mime = super().guess_type(path)
+            return mime + "; charset=utf-8" if mime == "text/plain" else mime
 
         def do_GET(self):
-            path = urlsplit(self.path).path
-            if path in FILES:
-                person, name, delay = FILES[path]
-                with lock:
-                    permitted = self.role() == (person, True) and person not in withdrawn
-                if permitted:
-                    self.reply(200, payloads[name], 'text/plain', delay=delay)
-                else:
-                    self.reply(403)
-            elif path in ('/', '/index.html', '/app.js'):
+            delay = delays.get(self.path.split("?")[0], 0)
+            if delay:
+                time.sleep(delay / 1000)
+            try:
                 super().do_GET()
-            else:
-                self.reply(404)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                return
 
-        def do_HEAD(self):
-            path = urlsplit(self.path).path
-            self.reply(405 if path in FILES else 404)
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
 
-    with ThreadingHTTPServer((host, port), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield f'http://127.0.0.1:{server.server_port}'
-        finally:
-            server.shutdown()
-            thread.join()
+    if port == 0:
+        server = ThreadingHTTPServer((host, 0), Handler)
+    else:
+        server = ThreadingHTTPServer((host, port), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        shown = "127.0.0.1" if host == "0.0.0.0" else host
+        yield f"http://{shown}:{server.server_port}"
+    finally:
+        server.shutdown()
+        thread.join()
 
 
-if __name__ == '__main__':
-    import os
-    with hosting(sys.argv[1] if len(sys.argv) > 1 else 'dist',
-                 os.environ.get('LAB_HOST', '127.0.0.1'),
-                 int(os.environ.get('LAB_PORT', '0'))) as url:
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("site", default="dist", nargs="?")
+    args = parser.parse_args()
+    with hosting(args.site, host="0.0.0.0" if os.environ.get("LAB_PORT") else "127.0.0.1",
+                 port=int(os.environ.get("LAB_PORT", "0"))) as url:
         print(url, flush=True)
-        Event().wait()
+        threading.Event().wait()

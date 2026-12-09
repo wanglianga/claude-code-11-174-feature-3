@@ -1,85 +1,70 @@
-// 对照实测：复现附件原始发布版（tests/original）的两个缺陷。
-// 仅用于证明问题来源，不作为交付验收。运行：node tests/repro-orig.mjs
+// 原始发布版缺陷对照：补偿工作台
+// 运行：node tests/repro-orig.mjs
+// 对照对象：附件原始发布版 tests/original/（未修改），同样在 390 / 1020 视口各拉一批。
+// 复现两个缺陷：
+//   1) 逐张卡片 append 后读取 offsetHeight 反写 paddingBottom，导致每张一次强制布局；
+//   2) 把退出会次 R32 强制判为 0 元退回（应为 40 元），汇总少 40 元。
+// 同时记录旧版 R31 初始结算文本，便于对照修复版“资格/到账分离”的显示。
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SRC = process.env.APP_DIR ? path.resolve(process.env.APP_DIR) : path.join(ROOT, 'tests', 'original');
-// 组装运行目录：旧版页面 + 数据文件（数据文件与修复版一致，取自 dist/）
-const APP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orig-release-'));
-for (const f of fs.readdirSync(SRC)) fs.copyFileSync(path.join(SRC, f), path.join(APP_DIR, f));
-for (const f of ['notes.txt', 'r28.txt'])
-  if (!fs.existsSync(path.join(APP_DIR, f))) fs.copyFileSync(path.join(ROOT, 'dist', f), path.join(APP_DIR, f));
 const require = createRequire(import.meta.url);
 let chromium;
 try { chromium = require('playwright').chromium; }
 catch { chromium = require('/opt/node-22/lib/node_modules/playwright').chromium; }
-const PYTHON = fs.existsSync('/opt/python-3.12/bin/python3') ? '/opt/python-3.12/bin/python3' : 'python3';
-const KIB = 1024;
 
-async function main() {
-  const server = spawn(PYTHON, ['lab.py', APP_DIR], { cwd: ROOT, env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '0' } });
+const PYTHON = fs.existsSync('/opt/python-3.12/bin/python3') ? '/opt/python-3.12/bin/python3' : 'python3';
+const WIDTHS = [390, 1020];
+
+async function measure(width) {
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width, height: 900 } });
+  const page = await ctx.newPage();
+  // tests/original 目录直接静态托管（不需要延迟）
+  const server = spawn(PYTHON, ['lab.py', 'tests/original'], { cwd: ROOT });
   const url = await new Promise((res, rej) => {
     let buf = '';
     server.stdout.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) res(buf.slice(0, i).trim()); });
     server.on('exit', c => rej(new Error('server exited ' + c)));
   });
-  console.log(`对照对象: ${SRC}（运行目录 ${APP_DIR}）@ ${url}`);
-
-  const browser = await chromium.launch();
-  const ctx = await browser.newContext({ acceptDownloads: true });
-  await ctx.addInitScript(() => {
-    const live = new Map();
-    const oc = URL.createObjectURL.bind(URL), orv = URL.revokeObjectURL.bind(URL);
-    URL.createObjectURL = b => { const u = oc(b); live.set(u, b.size); return u; };
-    URL.revokeObjectURL = u => { live.delete(u); return orv(u); };
-    window.__live = live;
-  });
-  const page = await ctx.newPage();
-  const liveBytes = () => page.evaluate(() => [...window.__live.values()].reduce((a, b) => a + b, 0));
-  let downloads = 0;
-  page.on('download', () => downloads++);
-
-  try {
-    await page.goto(url);
-    await page.waitForSelector('#project[data-ready="yes"]');
-
-    // 缺陷 1：连续「打开 → 下载 → 关闭」三轮
-    for (let i = 1; i <= 3; i++) {
-      await page.click('#open');
-      await Promise.all([page.waitForEvent('download'), page.click('#make')]);
-      await page.click('#close');
-      console.log(`第 ${i} 轮 下载+关窗 后, 存活下载对象合计 ${await liveBytes()} 字节 (${(await liveBytes()) / KIB} KiB)`);
-    }
-    const leaked = await liveBytes();
-    console.log(`缺陷 1 [${leaked > 650 * KIB ? '复现' : '未复现'}] 关窗三轮后仍存活 ${leaked} 字节 (${(leaked / KIB).toFixed(1)} KiB) — 超过 650 KiB 上限`);
-
-    // 缺陷 2：准备期间撤回，旧响应到达后仍成交；再打开还能继续下载
-    await page.click('#open');
-    const before = downloads;
-    await Promise.all([
-      page.waitForRequest(r => r.url().endsWith('/notes.txt')),
-      page.click('#make'),
-    ]);
-    await Promise.all([
-      page.waitForResponse(r => r.url().endsWith('/withdraw')),
-      page.click('#revoke'),
-    ]);
-    await page.waitForTimeout(1200); // 等旧响应（0.46s 延迟）落地
-    console.log(`缺陷 2a [${downloads > before ? '复现' : '未复现'}] 撤回后旧响应仍生成下载: 新增下载 ${downloads - before} 次, 存活 ${await liveBytes()} 字节`);
-    await page.click('#close');
-    await page.click('#open');
-    const before2 = downloads;
-    await page.click('#make');
-    await page.waitForTimeout(1200);
-    console.log(`缺陷 2b [${downloads > before2 ? '复现' : '未复现'}] 撤回后再打开导出窗点击, 新增下载 ${downloads - before2} 次, 存活 ${await liveBytes()} 字节`);
-  } finally {
-    await browser.close();
-    server.kill();
-  }
+  await page.goto(url);
+  const cdp = await ctx.newCDPSession(page);
+  await cdp.send('Performance.enable');
+  const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]));
+  const before = await metrics();
+  await page.click('#batch');
+  await page.waitForSelector('#R96', { timeout: 8000 });
+  await page.waitForTimeout(300);
+  const after = await metrics();
+  const layouts = after.LayoutCount - before.LayoutCount;
+  const summary = await page.evaluate(() => document.querySelector('#summary').textContent);
+  const r32 = await page.evaluate(() => document.querySelector('#R32 .settlement')?.textContent || '');
+  const r31 = await page.evaluate(() => document.querySelector('#R31 .settlement')?.textContent || '');
+  console.log(`[${width}] 加载到稳定: LayoutCount 增量=${layouts}（旧版 96 张逐张强制布局）`);
+  console.log(`[${width}] 汇总=${summary}`);
+  console.log(`[${width}] R32=${r32}  ← 旧版把 R32 退出按未赴约退回`);
+  // 旧版无“未加载先确认”拦截：直接写结果
+  console.log(`[${width}] R31 初始=${r31}`);
+  await browser.close();
+  server.kill();
+  return { width, layouts, summary, r32, r31 };
 }
-main().catch(e => { console.error('对照脚本异常:', e); process.exit(2); });
+
+async function main() {
+  console.log('对照对象: tests/original（附件原始发布版）');
+  const results = [];
+  for (const w of WIDTHS) results.push(await measure(w));
+  const bug1 = results.every(r => r.layouts > 16);
+  const bug2 = results.every(r => r.r32.includes('退回'));
+  console.log(`\n缺陷 1 [${bug1 ? '复现' : '未复现'}] 加载一批超过 16 次布局：390=${results[0].layouts} 次, 1020=${results[1].layouts} 次`);
+  console.log(`缺陷 2 [${bug2 ? '复现' : '未复现'}] 退出人员被按未赴约退回：R32=${results[0].r32}`);
+  fs.writeFileSync(path.join(ROOT, 'tests', 'repro-output.txt'),
+    results.map(r => `[${r.width}] LayoutCount 增量=${r.layouts}; 汇总=${r.summary}; R32=${r.r32}`).join('\n') + '\n');
+  if (!bug1 || !bug2) process.exitCode = 1;
+}
+
+main();

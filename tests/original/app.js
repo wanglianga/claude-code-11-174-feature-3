@@ -1,64 +1,37 @@
 
 const el=id=>document.getElementById(id);
-el('app').innerHTML=`<h1>研究工作台</h1><label>项目 <select id=project><option>研究甲</option><option>研究乙</option><option>研究甲（仅查看）</option></select></label>
- <label>参与者 <select id=person><option>R17</option><option>R28</option></select></label>
- <p id=session></p><p id=consent></p>
- <button id=open>打开导出窗</button><button id=revoke>撤回 R17 导出许可</button>
- <section id=panel hidden><button id=make>下载笔记</button><button id=prepare>重新准备当前文件</button>
- <button id=close>关闭导出窗</button></section>
- <output id=result></output>`;
-let withdrawn=false,version=0,blobUrl=null;
-const extant=new Set();
-const person=()=>el('person').value;
-const roles={'研究甲':'alpha','研究乙':'beta','研究甲（仅查看）':'alpha-reader'};
-const matches=id=>id==='R17'?el('project').value!=='研究乙':el('project').value==='研究乙';
-const allowed=id=>(id!=='R17'||!withdrawn)&&el('project').value!=='研究甲（仅查看）';
-async function login(){
- const response=await fetch('/sample-session',{method:'POST',headers:{'Content-Type':'application/json'},
-     body:JSON.stringify({role:roles[el('project').value]})});
- if(!response.ok)throw Error('无法建立样例会话');
- await response.json();
- el('project').dataset.session=el('project').value;
+el('app').innerHTML=`<h1>补偿资格与到账</h1><button id=batch>加载本批核验</button>
+ <button id=check>确认 R31 到账</button><button id=old>读取旧回执</button>
+ <p id=summary>等待本批核验</p><section id=ledger aria-label=核验明细></section><output id=result></output>`;
+const results=new Map(),payments=new Map();
+function notice(text){el('result').textContent=text;}
+function article(row){
+ const card=document.createElement('article');card.id=row.id;
+ const title=document.createElement('h2');title.textContent=row.id;card.append(title);
+ const state=document.createElement('p');state.className='settlement';
+ const payment=payments.get(row.id);
+ state.textContent=!row.amount?'资格退回':row.amount+' 元 · '+(payment?'已到账 · '+payment:'待到账');
+ card.append(state);
+ for(const text of row.notes){const note=document.createElement('p');note.textContent=text;card.append(note);}
+ return card;
 }
-function drop(url){URL.revokeObjectURL(url);extant.delete(url);}
-function reset(){for(const url of extant)drop(url);blobUrl=null;}
-function show(){
- const id=person();el('session').textContent=matches(id)?id+' · 预约已确认 · 已参加 · 笔记保留':'非本项目';
- el('consent').textContent=matches(id)?(allowed(id)?'导出已许可':
-   withdrawn?'导出许可已撤回':'当前账号无导出权限'):'';
-}
-function status(s){el('result').textContent=s;}
-el('open').onclick=()=>{
- const id=person();
- if(!matches(id)){status('非本项目');return;}
- el('panel').hidden=false;status('导出窗已打开');
-};
-function switchContext(){el('panel').hidden=true;version+=1;reset();show();}
-el('project').onchange=async()=>{switchContext();el('open').disabled=true;try{await login();}finally{el('open').disabled=false;}};
-el('person').onchange=switchContext;
-el('close').onclick=()=>{el('panel').hidden=true;status('导出窗已关闭');};
-el('revoke').onclick=async()=>{
- const response=await fetch('/withdraw',{method:'POST'});
- if(!response.ok){status('无权撤回');return;}
- withdrawn=true;version+=1;show();
-};
-async function download(force){
- const id=person();
- if(!matches(id)){status('非本项目');return;}
- if(!allowed(id)){status(el('consent').textContent);return;}
- const epoch=version;status('正在准备 '+id);
- let url=blobUrl;
- if(!url||force){
-   const response=await fetch(id==='R17'?'/notes.txt':'/r28.txt');
-   if(!response.ok){status('服务拒绝导出');return;}
-   const file=await response.blob();
-   
-   if(blobUrl)drop(blobUrl);
-   url=URL.createObjectURL(file);extant.add(url);
-   if(false)blobUrl=url;
+el('batch').onclick=async()=>{
+ const source=await(await fetch('/attendance.json')).json();
+ let total=0,eligible=0;
+ for(const row of source){
+   let amount=row.status==='完整'?100:row.status==='退出'?Math.min(100,row.minutes*2):0;
+   if(row.id==='R32')amount=0; total+=amount;eligible+=Number(amount>0);
+   results.set(row.id,{...row,amount});
+   const card=article({...row,amount});el('ledger').append(card);card.style.paddingBottom=(8+card.offsetHeight%3)+'px';
  }
- const a=document.createElement('a');a.href=url;a.download=id+'.txt';a.click();status(id+' 已生成');
- 
+ el('summary').textContent=source.length+' 条 · '+eligible+' 条符合 · 合计 '+total+' 元';
+};
+async function receipt(path){
+ const row=await(await fetch(path)).json(),current=results.get(row.id);
+ if(!current||!current.amount||row.amount!==current.amount){notice('资格尚未核实');return;}
+ if(row.kind==='到账')payments.set(row.id,row.number);
+ el(row.id).replaceWith(article(current));
+ notice(payments.has(row.id)?'确认到账 '+payments.get(row.id):'仍待到账');
 }
-el('make').onclick=()=>download(false);el('prepare').onclick=()=>download(true);
-await login();show();el('project').dataset.ready='yes';
+el('check').onclick=()=>receipt('/receipt.json');
+el('old').onclick=()=>receipt('/old.json');

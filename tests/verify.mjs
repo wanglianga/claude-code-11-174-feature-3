@@ -1,223 +1,198 @@
-// Chromium 实测脚本：研究工作台导出窗修复验证
+// Chromium 观测脚本：补偿核验工作台（修复版）
 // 运行：node tests/verify.mjs
-// 覆盖：三次正常下载逐次核内容、关窗后占用、补下载实际传输、另一项目导出尝试、
-//       R17 准备期间撤回 + 旧响应到达后再打开和点击、撤回后旧链接失效、
-//       存活下载对象合计字节（峰值 ≤ 650 KiB，撤回后为零）、本机已下载文件不受影响。
+//
+// 在 390 与 1020 CSS 像素宽视口各执行一遍：
+//   点击“加载本批核验” → 本批布局稳定，统计 LayoutCount 增量（≤16）；
+//   记录首屏完整可见卡片数、明细区（#notes）总高度；
+//   校验 96 条实际说明/编号/资格/汇总均可读；
+//   未加载时尝试“确认 R31 到账”，核实被拒绝；
+//   加载后实读 R31/R32/R33 的资格；
+//   实际确认 R31 的到账回执，再读取随后到达的旧待到账结果，
+//   校验 R31 仍为同一笔到账、R32 仍 40 元待到账、R33 仍为退回。
+// 布局计量用 Chrome DevTools Protocol 的 Performance.LayoutCount（累计布局次数）。
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const OUT = path.join(ROOT, 'tests', 'downloads');
-fs.rmSync(OUT, { recursive: true, force: true });
-fs.mkdirSync(OUT, { recursive: true });
-
 const require = createRequire(import.meta.url);
 let chromium;
 try { chromium = require('playwright').chromium; }
 catch { chromium = require('/opt/node-22/lib/node_modules/playwright').chromium; }
 
 const PYTHON = fs.existsSync('/opt/python-3.12/bin/python3') ? '/opt/python-3.12/bin/python3' : 'python3';
-const KIB = 1024, NOTE_BYTES = 600 * KIB, PEAK_LIMIT = 650 * KIB;
-const sha256 = b => crypto.createHash('sha256').update(b).digest('hex');
-const ORIG = {
-  'R17': { file: 'notes.txt', sha: sha256(fs.readFileSync(path.join(ROOT, 'dist', 'notes.txt'))) },
-  'R28': { file: 'r28.txt', sha: sha256(fs.readFileSync(path.join(ROOT, 'dist', 'r28.txt'))) },
-};
+const LAYOUT_LIMIT = 16;
+const WIDTHS = [390, 1020];
+const HEIGHT = 900;
 
 const checks = [];
-let peak = 0;
 function check(name, cond, detail = '') {
   checks.push({ name, pass: !!cond, detail });
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
 }
-async function sample(page, label) {
-  const m = await page.evaluate(async () => {
-    let total = 0; const items = [];
-    for (const [u, size] of window.__live) {
-      let valid = true;
-      try { await fetch(u).then(r => r.arrayBuffer()); } catch { valid = false; }
-      items.push({ url: u, size, valid });
-      if (valid) total += size;
-    }
-    return { total, items };
+const money = n => '¥' + Number(n).toFixed(2);
+
+function startServer() {
+  const server = spawn(PYTHON, ['lab.py', 'dist'], { cwd: ROOT });
+  return new Promise((res, rej) => {
+    let buf = '';
+    server.stdout.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) res({ server, url: buf.slice(0, i).trim() }); });
+    server.on('exit', c => rej(new Error('server exited ' + c)));
+    server.on('error', rej);
   });
-  peak = Math.max(peak, m.total);
-  console.log(`  [存活下载对象] ${label}: ${m.total} 字节 (${(m.total / KIB).toFixed(1)} KiB), 对象数=${m.items.length}`);
-  return m;
+}
+
+// 计算首屏完整可见的卡片：其包围盒上下边都在视口内（不被页首 header 遮挡无需考虑）。
+function firstScreen(page) {
+  return page.evaluate(() => {
+    const vh = window.innerHeight;
+    const cards = [...document.querySelectorAll('#notes .card')];
+    const visible = cards.filter(c => {
+      const r = c.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= vh && r.height > 0;
+    });
+    return visible.map(c => c.querySelector('.card-id').textContent);
+  });
+}
+
+async function measure(width, serverUrl) {
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width, height: HEIGHT } });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.goto(serverUrl);
+  const cdp = await ctx.newCDPSession(page);
+  await cdp.send('Performance.enable');
+  const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]));
+
+  // ---- 未加载时尝试确认 R31，核实被拒绝 ----
+  const m0 = await metrics();
+  await page.click('#check');
+  await page.waitForTimeout(200);
+  const refused = await page.evaluate(() => ({
+    text: document.querySelector('#result').textContent,
+    cards: document.querySelectorAll('#notes .card').length,
+  }));
+  check(`[${width}] 未加载时确认 R31 被拒绝`, refused.text.includes('尚未核实') && refused.cards === 0, refused.text);
+
+  // ---- 点击加载 → 本批布局稳定 ----
+  const before = await metrics();
+  const t0 = Date.now();
+  await page.click('#batch');
+  await page.waitForSelector('#card-R96', { timeout: 8000 });
+  // 轮询 LayoutCount 直至 250ms 不再增长，视为本批布局稳定。
+  let last = -1, stableSince = Date.now(), now, elapsed;
+  for (;;) {
+    now = await metrics();
+    if (now.LayoutCount !== last) { last = now.LayoutCount; stableSince = Date.now(); }
+    else if (Date.now() - stableSince >= 250) break;
+    if (Date.now() - t0 > 8000) break;
+    await page.waitForTimeout(25);
+  }
+  elapsed = Date.now() - t0;
+  const layoutDelta = now.LayoutCount - before.LayoutCount;
+  const layoutMs = ((now.LayoutDuration - before.LayoutDuration) * 1000);
+  check(`[${width}] 加载到稳定布局次数 ≤ ${LAYOUT_LIMIT}`, layoutDelta <= LAYOUT_LIMIT,
+    `LayoutCount 增量=${layoutDelta}, 布局耗时=${layoutMs.toFixed(1)}ms, 用时=${elapsed}ms`);
+
+  // ---- 首屏完整可见卡片数 & 明细区总高度 ----
+  const visible = await firstScreen(page);
+  const ledgerH = await page.evaluate(() => Math.round(document.querySelector('#notes').getBoundingClientRect().height));
+  console.log(`  [${width}] 首屏完整可见卡片数=${visible.length}（${visible.slice(0, 4).join(', ')}${visible.length > 4 ? ' …' : ''}）`);
+  console.log(`  [${width}] 明细区 #notes 总高度=${ledgerH}px`);
+  check(`[${width}] 首屏存在完整可见卡片`, visible.length > 0, `${visible.length} 张`);
+  check(`[${width}] 明细区高度为正且已生成全部 96 卡`, ledgerH > 0 && await page.evaluate(() => document.querySelectorAll('#notes .card').length) === 96, `${ledgerH}px`);
+
+  // ---- 96 条说明/编号/资格/汇总均可读 ----
+  const content = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('#notes .card')];
+    const data = cards.map(c => ({
+      id: c.querySelector('.card-id').textContent,
+      settle: c.querySelector('.settlement').textContent,
+      notes: [...c.querySelectorAll('.notes .note')].map(n => n.textContent.replace(/^\s*\d+\.\s*/, '')),
+    }));
+    return { data, summary: document.querySelector('#summary').textContent, ledgerLinks: document.querySelectorAll('#ledger a').length };
+  });
+  const idsUnique = new Set(content.data.map(c => c.id)).size === 96;
+  const notesCount = content.data.reduce((s, c) => s + c.notes.length, 0);
+  const everyNoteReadable = content.data.every(c => c.notes.length > 0 && c.notes.every(n => n.length > 0));
+  check(`[${width}] 96 条编号唯一且可读`, idsUnique, `${new Set(content.data.map(c => c.id)).size} 个唯一编号`);
+  check(`[${width}] 全部说明条数可读`, notesCount > 0 && everyNoteReadable, `${notesCount} 条说明`);
+  // 与源数据逐条比对，确认页面渲染的是完整说明而非截断/占位。
+  const source = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist', 'attendance.json'), 'utf8'));
+  const srcNotes = Object.fromEntries(source.map(r => [r.id, r.notes]));
+  const notesExact = content.data.every(c => {
+    const want = srcNotes[c.id];
+    return want && want.length === c.notes.length && want.every((t, i) => t === c.notes[i]);
+  });
+  check(`[${width}] 说明逐条与源数据一致`, notesExact, `${notesCount} 条完整说明`);
+  check(`[${width}] 明细索引可读`, content.ledgerLinks === 96, `${content.ledgerLinks} 个编号索引`);
+  check(`[${width}] 汇总可读`, content.summary.includes('96 条') && content.summary.includes('64 条符合资格') && content.summary.includes(money(5640)), content.summary);
+
+  const recById = Object.fromEntries(content.data.map(c => [c.id, c]));
+  check(`[${width}] R31 资格为符合 100 元`, recById.R31.settle.includes('资格：符合') && recById.R31.settle.includes(money(100)), recById.R31.settle);
+  check(`[${width}] R32 资格为 40 元（退出按分钟结算）`, recById.R32.settle.includes('资格：符合') && recById.R32.settle.includes(money(40)), recById.R32.settle);
+  check(`[${width}] R33 资格为退回`, recById.R33.settle.includes('资格：退回'), recById.R33.settle);
+
+  // ---- 实际确认 R31 的付款回执 ----
+  await page.click('#check');
+  await page.waitForTimeout(300);   // 等 receipt.json 返回并处理
+  let r31 = await page.evaluate(() => document.querySelector('#card-R31 .settlement').textContent);
+  check(`[${width}] 确认回执后 R31 显示同一笔到账 P-R31`, r31.includes('已到账 P-R31') && r31.includes(money(100)), r31);
+
+  // ---- 读取随后到达的旧待到账结果（/old.json 延迟 120ms）----
+  await page.click('#old');
+  await page.waitForTimeout(400);
+  r31 = await page.evaluate(() => document.querySelector('#card-R31 .settlement').textContent);
+  const r32 = await page.evaluate(() => document.querySelector('#card-R32 .settlement').textContent);
+  const r33 = await page.evaluate(() => document.querySelector('#card-R33 .settlement').textContent);
+  check(`[${width}] 旧回执到达后 R31 仍为同一笔到账 P-R31`, r31.includes('已到账 P-R31'), r31);
+  check(`[${width}] 旧回执到达后 R32 仍为 40 元待到账`, r32.includes(money(40)) && r32.includes('待到账'), r32);
+  check(`[${width}] 旧回执到达后 R33 仍为退回`, r33.includes('资格：退回'), r33);
+  const oldNotice = await page.evaluate(() => document.querySelector('#result').textContent);
+  check(`[${width}] 旧回执提示不改写到账`, oldNotice.includes('待到账') || oldNotice.includes('不受旧回执影响'), oldNotice);
+
+  // ---- R31 保持稳定：访问 R31 卡片链接与原位不漂移 ----
+  const r31Id = await page.evaluate(() => document.getElementById('card-R31')?.id);
+  check(`[${width}] R31 卡片编号稳定`, r31Id === 'card-R31', String(r31Id));
+
+  check(`[${width}] 全程无脚本错误`, errors.length === 0, errors.join(' | '));
+
+  await browser.close();
+  return { width, layoutDelta, layoutMs, elapsed, visible: visible.length, ledgerH, errors };
 }
 
 async function main() {
-  // 启动样例环境（与附件一致的 lab.py）
-  const server = spawn(PYTHON, ['lab.py', 'dist'], { cwd: ROOT, env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '0' } });
-  const url = await new Promise((res, rej) => {
-    let buf = '';
-    server.stdout.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) res(buf.slice(0, i).trim()); });
-    server.on('exit', c => rej(new Error('server exited ' + c)));
-  });
+  const { server, url } = await startServer();
   console.log('工作台地址:', url);
-
-  const browser = await chromium.launch();
-  const ctx = await browser.newContext({ acceptDownloads: true });
-  await ctx.addInitScript(() => {
-    const live = new Map(); const all = [];
-    const oc = URL.createObjectURL.bind(URL), orv = URL.revokeObjectURL.bind(URL);
-    URL.createObjectURL = b => { const u = oc(b); live.set(u, b.size); all.push(u); return u; };
-    URL.revokeObjectURL = u => { live.delete(u); return orv(u); };
-    window.__live = live; window.__allUrls = all;
-  });
-  const page = await ctx.newPage();
-
-  const fileResponses = [];           // 笔记文件的真实网络响应（实际传输证据）
-  page.on('response', r => {
-    const p = new URL(r.url()).pathname;
-    if (p === '/notes.txt' || p === '/r28.txt') fileResponses.push({ path: p, status: r.status() });
-  });
-  const downloads = [];               // 全部下载事件
-  page.on('download', d => downloads.push(d));
-
-  const statusOf = id => page.locator(id).textContent();
-  const result = () => page.locator('#result').textContent();
-  const panelHidden = () => page.locator('#panel').isHidden();
-  const selectProject = async label => {
-    await page.selectOption('#project', label);
-    await page.waitForFunction(l => document.getElementById('project').dataset.session === l, label);
-  };
-  const fetchStatus = p => page.evaluate(async p => (await fetch(p)).status, p);
-  const savedFiles = [];
-  async function downloadVia(button, tag, person) {
-    const before = fileResponses.length;
-    const [dl] = await Promise.all([page.waitForEvent('download'), page.click(button)]);
-    const file = path.join(OUT, `${tag}.txt`);
-    await dl.saveAs(file);
-    const buf = fs.readFileSync(file);
-    savedFiles.push({ file, sha: sha256(buf) });
-    return { buf, sha: sha256(buf), newResponses: fileResponses.slice(before), want: ORIG[person] };
-  }
-
+  const results = [];
   try {
-    await page.goto(url);
-    await page.waitForSelector('#project[data-ready="yes"]');
-
-    // ---------- 阶段 A：研究甲 / R17，首次打开导出窗 → 三次正常下载 ----------
-    console.log('\n== 阶段 A：研究甲 / R17 三次正常下载与关窗 ==');
-    check('A0 初始状态分别显示', (await statusOf('#st-booking')) === '已确认' && (await statusOf('#st-attend')) === '已参加'
-      && (await statusOf('#st-retain')) === '已保留' && (await statusOf('#st-export')) === '已许可',
-      `预约=${await statusOf('#st-booking')} 参加=${await statusOf('#st-attend')} 保留=${await statusOf('#st-retain')} 导出=${await statusOf('#st-export')}`);
-
-    await page.click('#open');
-    check('A1 首次打开导出窗', !(await panelHidden()));
-
-    const d1 = await downloadVia('#make', 'R17-第1次', 'R17');
-    check('A2 第1次下载内容完整', d1.buf.length === NOTE_BYTES && d1.sha === d1.want.sha,
-      `${d1.buf.length} 字节, sha256=${d1.sha.slice(0, 16)}…`);
-    const m1 = await sample(page, '第1次下载后（导出窗开着）');
-    check('A3 窗内占用不超过 650 KiB', m1.total <= PEAK_LIMIT, `${m1.total} 字节`);
-
-    await page.click('#close');
-    const m2 = await sample(page, '关闭导出窗后');
-    check('A4 关窗后占用为零', m2.total === 0, `${m2.total} 字节`);
-    check('A5 关窗后参与者状态仍可查看', (await statusOf('#st-booking')) === '已确认'
-      && (await statusOf('#st-attend')) === '已参加' && (await statusOf('#st-retain')) === '已保留');
-
-    await page.click('#open');
-    const d2 = await downloadVia('#make', 'R17-第2次-补下载', 'R17');
-    check('A6 补下载内容完整', d2.buf.length === NOTE_BYTES && d2.sha === d2.want.sha, `${d2.buf.length} 字节`);
-    check('A7 补下载发生实际传输', d2.newResponses.some(r => r.path === '/notes.txt' && r.status === 200),
-      JSON.stringify(d2.newResponses));
-    await sample(page, '补下载后（导出窗开着）');
-
-    const d3 = await downloadVia('#prepare', 'R17-第3次-重新准备', 'R17');
-    check('A8 第3次（重新准备）内容完整', d3.buf.length === NOTE_BYTES && d3.sha === d3.want.sha, `${d3.buf.length} 字节`);
-    const m3 = await sample(page, '重新准备替换后');
-    check('A9 替换后仍只有一份对象', m3.total === NOTE_BYTES && m3.items.length === 1, `${m3.total} 字节, 对象数=${m3.items.length}`);
-    await page.click('#close');
-    const m4 = await sample(page, '阶段A结束关窗后');
-    check('A10 三次下载后关窗占用为零', m4.total === 0);
-
-    // ---------- 阶段 B：另一项目导出尝试 ----------
-    console.log('\n== 阶段 B：另一项目与仅查看账号 ==');
-    await selectProject('研究乙');
-    check('B1 研究乙下 R17 为非本项目', (await statusOf('#st-export')) === '非本项目');
-    await page.click('#open');
-    check('B2 研究乙下 R17 打不开导出窗', await panelHidden(), `提示=${await result()}`);
-    check('B3 研究乙会话直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    await page.selectOption('#person', 'R28');
-    await page.click('#open');
-    const d4 = await downloadVia('#make', 'R28-研究乙', 'R28');
-    check('B4 研究乙导出 R28 内容完整', d4.buf.length === NOTE_BYTES && d4.sha === d4.want.sha, `${d4.buf.length} 字节`);
-    await page.click('#close');
-
-    await selectProject('研究甲（仅查看）');
-    await page.selectOption('#person', 'R17');
-    check('B5 仅查看账号显示无导出权限', (await statusOf('#st-export')) === '当前账号无导出权限');
-    await page.click('#open');
-    const reqBefore = fileResponses.length, dlBefore = downloads.length;
-    await page.click('#make');
-    check('B6 仅查看账号导出被拦截', (downloads.length === dlBefore) && (fileResponses.length === reqBefore)
-      && (await result()) === '当前账号无导出权限', `提示=${await result()}`);
-    check('B7 仅查看会话直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    // ---------- 阶段 C：R17 准备期间撤回，旧响应到达后再打开和点击 ----------
-    console.log('\n== 阶段 C：准备期间撤回 + 旧响应到达后再打开和点击 ==');
-    await selectProject('研究甲');
-    await page.click('#open');
-    const dlBeforeRace = downloads.length;
-    await Promise.all([
-      page.waitForRequest(r => r.url().endsWith('/notes.txt')), // 请求已在途
-      page.click('#make'),                                      // 开始准备（服务端延迟 0.46s）
-    ]);
-    await Promise.all([
-      page.waitForResponse(r => r.url().endsWith('/withdraw') && r.status() === 200),
-      page.click('#revoke'),                                     // 准备期间撤回
-    ]);
-    check('C1 撤回请求已被接受', (await statusOf('#st-export')) === '许可已撤回');
-    await page.waitForFunction(() => document.getElementById('result').textContent.includes('已丢弃')); // 旧响应到达并被处理
-    check('C2 旧响应到达后被丢弃', true, `提示=${await result()}`);
-    check('C3 撤回后未生成新下载', downloads.length === dlBeforeRace, `下载事件数=${downloads.length}`);
-    const m5 = await sample(page, '撤回后');
-    check('C4 撤回后存活对象为零', m5.total === 0, `${m5.total} 字节`);
-
-    await page.click('#close');
-    await page.click('#open');                                   // 关闭后再打开导出窗
-    const reqBefore2 = fileResponses.length;
-    await page.click('#make');
-    await page.click('#prepare');
-    check('C5 再打开后点击不再继续下载', downloads.length === dlBeforeRace && fileResponses.length === reqBefore2
-      && (await result()) === '许可已撤回', `提示=${await result()}`);
-    check('C6 撤回后直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    const stale = await page.evaluate(async () => {
-      const bad = [];
-      for (const u of window.__allUrls) { try { await fetch(u); bad.push(u); } catch { } }
-      return { total: window.__allUrls.length, stillValid: bad };
-    });
-    check('C7 历史下载链接全部失效', stale.stillValid.length === 0, `共 ${stale.total} 个历史链接, 仍有效 ${stale.stillValid.length} 个`);
-    check('C8 撤回后预约/参加/保留仍可查看', (await statusOf('#st-booking')) === '已确认'
-      && (await statusOf('#st-attend')) === '已参加' && (await statusOf('#st-retain')) === '已保留');
-
-    // ---------- 汇总 ----------
-    console.log('\n== 汇总 ==');
-    check('S1 峰值存活下载对象 ≤ 650 KiB', peak <= PEAK_LIMIT, `峰值 ${peak} 字节 (${(peak / KIB).toFixed(1)} KiB)`);
-    const finalLive = await sample(page, '流程结束');
-    check('S2 撤回后合计字节为零', finalLive.total === 0, `${finalLive.total} 字节`);
-    const intact = savedFiles.every(f => fs.existsSync(f.file) && sha256(fs.readFileSync(f.file)) === f.sha);
-    check('S3 本机已下载文件不受影响', intact, `${savedFiles.length} 个文件哈希复核`);
-    check('S4 全程下载次数符合预期', downloads.length === 4, `R17×3 + R28×1 = ${downloads.length}`);
+    for (const width of WIDTHS) {
+      console.log(`\n== 视口 ${width} CSS 像素宽（高 ${HEIGHT}） ==`);
+      results.push(await measure(width, url));
+    }
   } finally {
-    await browser.close();
     server.kill();
   }
 
-  const failed = checks.filter(c => !c.pass);
-  const report = { when: new Date().toISOString(), peakBytes: peak, peakLimit: PEAK_LIMIT, checks, failed: failed.length };
-  fs.writeFileSync(path.join(ROOT, 'tests', 'results.json'), JSON.stringify(report, null, 2));
-  console.log(`\n结果: ${checks.length - failed.length}/${checks.length} 通过, 峰值 ${peak} 字节 (${(peak / KIB).toFixed(1)} KiB)`);
-  process.exit(failed.length ? 1 : 0);
+  // 汇总：两种视口各 ≤16 次布局
+  for (const r of results) {
+    check(`视口 ${r.width} 布局次数 ≤ ${LAYOUT_LIMIT}`, r.layoutDelta <= LAYOUT_LIMIT, `${r.layoutDelta} 次, ${r.layoutMs.toFixed(1)}ms`);
+  }
+
+  const passed = checks.filter(c => c.pass).length;
+  console.log(`\n== 汇总 ==\n结果: ${passed}/${checks.length} 通过`);
+  fs.writeFileSync(path.join(ROOT, 'tests', 'results.json'),
+    JSON.stringify({ viewports: results, checks }, null, 2) + '\n');
+  fs.writeFileSync(path.join(ROOT, 'tests', 'verify-output.txt'), render());
+  if (passed !== checks.length) process.exitCode = 1;
 }
 
-main().catch(e => { console.error('实测脚本异常:', e); process.exit(2); });
+function render() {
+  return checks.map(c => `${c.pass ? 'PASS' : 'FAIL'}  ${c.name}${c.detail ? '  — ' + c.detail : ''}`).join('\n') + '\n';
+}
+
+main();

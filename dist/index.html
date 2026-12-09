@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>补偿工作台</title>
+<style>
+/* 补偿核验工作台的发布版样式。
+   关键约束：
+   - 批量渲染一次成型，卡片不写内容相关的高度/内边距（任何 form→measure 回环都会在
+     逐项写时触发布局，旧版正是如此）。
+   - 宽屏（≥720px）卡片用双列网格，财务可同屏核对多笔收讫；窄屏用单列。
+   - 文字换行只靠 overflow-wrap，不依赖动画或容器测量。 */
+*{box-sizing:border-box}
+html{background:#f4f7fa}
+body{font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0 auto;max-width:1180px;padding:12px 10px 32px;color:#182536}
+button{font:inherit;padding:7px 12px;margin:0 6px 6px 0;border:1px solid #8ea3bb;border-radius:6px;background:#fff;cursor:pointer}
+button:hover{background:#eef3f8}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.primary{background:#17538a;border-color:#17538a;color:#fff}
+button.primary:hover{background:#1c63a6}
+h1{font-size:19px;margin:0 0 2px;line-height:1.2}
+.lead{margin:0 0 6px;color:#43566c;font-size:13px;line-height:1.35}
+.output{margin:4px 0 8px;padding:5px 10px;border-left:4px solid #17538a;background:#eaf1f8;font-size:13px;min-height:1.9em;white-space:pre-wrap;overflow-wrap:anywhere}
+.summary{margin:0 0 6px;padding:5px 10px;border:1px solid #c3d0df;border-radius:6px;background:#fff;font-weight:600;font-size:14px}
+#ledger{list-style:none;margin:0 0 8px;padding:0 0 3px;display:flex;flex-wrap:nowrap;gap:3px;overflow-x:auto;scrollbar-width:thin}
+#ledger li{min-width:0;flex:0 0 auto}
+#ledger a{display:inline-block;padding:0 6px;border:1px solid #c3d0df;border-radius:4px;background:#fff;color:#17538a;font-size:12px;text-decoration:none;line-height:1.45}
+#ledger a:hover{background:#eef3f8}
+#notes{display:grid;grid-template-columns:1fr;gap:8px}
+@media (min-width:720px){#notes{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.card{background:#fff;border:1px solid #c3d0df;border-radius:6px;padding:8px 10px;min-width:0}
+.card-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;border-bottom:1px solid #e4ebf2;padding-bottom:4px;margin-bottom:4px}
+.card-id{font-weight:700;font-size:15px}
+.tag{font-size:12px;padding:0 7px;border-radius:10px;background:#eef3f8;border:1px solid #c3d0df;white-space:nowrap}
+.settlement{font-weight:600;margin:0 0 2px;font-size:14px}
+.note{margin:0 0 2px;font-size:13px;line-height:1.4;color:#31445a;overflow-wrap:anywhere}
+.note .idx{color:#7a8ca0;margin-right:3px}
+.notes-label{font-size:11px;color:#7a8ca0;margin:3px 0 1px;letter-spacing:.04em}
+@media (max-width:719px){
+  .card-id{font-size:15px}
+  #notes{gap:7px}
+}
+</style>
+<main id="app">
+  <div class="topbar">
+    <h1>补偿核验工作台</h1>
+  </div>
+  <p class="lead">完整会次 100 元；退出按有效分钟每分钟 2 元、最高 100 元；未赴约退回。核验只决定资格，到账须有付款回执。</p>
+  <button id="batch" class="primary">加载本批核验</button>
+  <button id="check">确认 R31 到账</button>
+  <button id="old">读取旧回执</button>
+  <output id="result" class="output">等待本批核验</output>
+  <p id="summary" class="summary">等待本批核验</p>
+  <ul id="ledger" aria-label="核验明细"></ul>
+  <div id="notes" aria-label="核验说明"></div>
+</main>
+<template id="template-card">
+  <article class="card">
+    <div class="card-head">
+      <span class="card-id"></span>
+      <span class="tag"></span>
+    </div>
+    <p class="settlement"></p>
+    <p class="notes-label">核验说明</p>
+    <div class="notes"></div>
+  </article>
+</template>
+<script type="module" src="/app.js"></script>
+</html>
